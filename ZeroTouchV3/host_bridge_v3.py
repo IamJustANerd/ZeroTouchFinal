@@ -90,6 +90,8 @@ def _force_maximize():
         hwnd = user32.GetForegroundWindow()
         if hwnd:
             user32.ShowWindow(hwnd, 3) # SW_MAXIMIZE
+            # HWND_TOP = 0, SWP_NOSIZE = 1, SWP_NOMOVE = 2 => flags = 3
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 3)
     except Exception as e:
         print(f"[bridge_v3] Failed to force maximize: {e}")
 

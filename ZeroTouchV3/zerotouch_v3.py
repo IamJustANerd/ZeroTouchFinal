@@ -62,7 +62,7 @@ import emr_rag
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout,
-    QHBoxLayout, QLabel, QFrame, QScrollArea, QPushButton,
+    QHBoxLayout, QLabel, QFrame, QScrollArea, QPushButton, QProgressBar,
 )
 from PyQt6.QtCore  import Qt, QThread, pyqtSignal, QTimer, QPoint
 from PyQt6.QtGui   import (
@@ -82,7 +82,7 @@ WAKE_WORD_MODEL  = os.path.join(STT_DIR, "models", "hello_zerotouch_v2.onnx")
 WAKE_WORD_THRESH = 0.85
 SAMPLE_RATE      = 16000
 OWW_CHUNK        = 1280
-SILENCE_THRESHOLD    = 0.03
+SILENCE_THRESHOLD    = 0.015
 # How long the STT waits for silence before it stops recording and transcribes.
 # Keep this identical to stt_activation.py (3.5s) — this is the RECORDING cutoff.
 SILENCE_TIMEOUT      = 3.5
@@ -139,7 +139,7 @@ class GestureThread(QThread):
     def __init__(self):
         super().__init__()
         self._running = False
-        self._fist_hold_start = None
+        self._sleep_hold_start = None
 
     def run(self):
         try:
@@ -149,20 +149,33 @@ class GestureThread(QThread):
             return
         self._running = True
         self._engine  = HandTrackerEngine(debug=True, callback=self._cb)
+        self._engine.clutch.grace_period = 0.5
         self._engine.run()
 
     def _cb(self, img, state, progress, mlp_gest, fps):
-        self.frame_ready.emit(img, state, progress, mlp_gest, fps)
-        if state == "ACTIVE":
-            self.wake_requested.emit()
-        if mlp_gest == "Fist":
-            if self._fist_hold_start is None:
-                self._fist_hold_start = time.time()
-            elif time.time() - self._fist_hold_start >= SLEEP_GESTURE_HOLD:
-                self.sleep_requested.emit()
-                self._fist_hold_start = None
+        sleep_progress = 0.0
+        just_slept = False
+        # Hanya hitung sleep progress jika sistem sedang WAKE (ACTIVE)
+        if state == "ACTIVE" and mlp_gest in ["Unknown", "No Hand"]:
+            if self._sleep_hold_start is None:
+                self._sleep_hold_start = time.time()
+            else:
+                elapsed = time.time() - self._sleep_hold_start
+                sleep_progress = min(elapsed / SLEEP_GESTURE_HOLD, 1.0)
+                if elapsed >= SLEEP_GESTURE_HOLD:
+                    self.sleep_requested.emit()
+                    self._sleep_hold_start = None
+                    just_slept = True
         else:
-            self._fist_hold_start = None
+            self._sleep_hold_start = None
+
+        display_state = "SLEEPING" if sleep_progress > 0 else state
+        display_progress = sleep_progress if sleep_progress > 0 else progress
+
+        self.frame_ready.emit(img, display_state, display_progress, mlp_gest, fps)
+        
+        if state == "ACTIVE" and not just_slept:
+            self.wake_requested.emit()
 
     def set_active(self, active: bool):
         if hasattr(self, "_engine"):
@@ -172,7 +185,7 @@ class GestureThread(QThread):
             else:
                 self._engine.clutch.state = "IDLE"
                 self._engine.clutch.progress = 0
-                self._engine.clutch.grace_period = 1.0
+                self._engine.clutch.grace_period = 0.5
 
     def stop(self):
         self._running = False
@@ -189,32 +202,40 @@ class STTThread(QThread):
     transcription_ready = pyqtSignal(str)
     status_changed      = pyqtSignal(str)
     mic_volume          = pyqtSignal(float)
+    silence_progress    = pyqtSignal(float)   # 0.0–1.0 selama LISTENING (mengisi saat hening)
 
     def __init__(self):
         super().__init__()
-        self._running      = True
-        self._ptt_active   = threading.Event()
-        self._ptt_stop     = threading.Event()
-        self._force_listen = False
-        self._voice_awake  = False
-        self._processing   = False  # Flag to block audio input while LLM is thinking
+        self._running         = True
+        self.is_ready         = False  # Startup flag
+        self._force_listen    = False
+        self._voice_awake     = False
+        self._processing      = False  # Flag to block audio input while LLM is thinking
+        self._reset_requested = False  # FIX #3: Inisialisasi agar tidak AttributeError
 
     def set_processing(self, processing: bool):
+        prev = self._processing
         self._processing = processing
+        if processing:
+            self._reset_requested = True
+        print(f"[DBG][STT] set_processing: {prev} → {processing} | reset_requested={self._reset_requested}")
 
     def set_force_listen(self, force: bool):
+        prev = self._force_listen
         self._force_listen = force
+        print(f"[DBG][STT] set_force_listen: {prev} → {force}")
 
     def set_voice_awake(self, awake: bool):
+        prev = self._voice_awake
         self._voice_awake = awake
+        print(f"[DBG][STT] set_voice_awake: {prev} → {awake}")
 
-    def ptt_start(self):
-        self._ptt_active.set()
-        self._ptt_stop.clear()
-
-    def ptt_stop(self):
-        self._ptt_stop.set()
-        self._ptt_active.clear()
+    def _do_reset(self, state, buf, session_max_rms, trigger_count):
+        self._reset_requested = False
+        from enum import Enum, auto
+        # We need S.IDLE, but S is defined in run. We can just return 'IDLE' state string
+        # Actually it's better to just handle the reset inside the loop using a flag
+        pass
 
     def run(self):
         try:
@@ -254,6 +275,9 @@ class STTThread(QThread):
                                 dtype="float32", blocksize=OWW_CHUNK,
                                 callback=_cb)
         self.status_changed.emit("IDLE")
+        
+        # Tandai STT sudah sepenuhnya siap
+        self.is_ready = True
 
         trigger_count = 0
         REQUIRED_TRIGGERS = 5
@@ -261,114 +285,118 @@ class STTThread(QThread):
         with stream:
             while self._running:
                 try:
-                    block = audio_q.get(timeout=0.1)
-                except queue.Empty:
-                    # Check for PTT press even when no audio block is ready
-                    if state == S.IDLE and self._ptt_active.is_set():
-                        state = S.LISTENING
-                        buf   = []
-                        last_speech = time.time()
+                    if getattr(self, "_reset_requested", False):
+                        self._reset_requested = False
+                        print(f"[DBG][STT] Reset requested — flushing buffer, going IDLE. voice_awake={self._voice_awake} force_listen={self._force_listen} processing={self._processing}")
+                        state = S.IDLE
+                        buf = []
                         session_max_rms = 0.0
-                        self.status_changed.emit("LISTENING")
-                    continue
-
-                mono     = block[:, 0]
-                rms_raw  = float(np.sqrt(np.mean(mono.astype(np.float32) ** 2)))
-                self.mic_volume.emit(rms_raw)
-
-                # ── IDLE: wake word detection ──
-                if state == S.IDLE:
-                    # Exact same conversion as stt_activation._float32_to_int16
-                    chunk_i16   = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
-                    predictions = oww.predict(chunk_i16)
-                    wake_triggered = False
-                    for ww_name, score in predictions.items():
-                        if score >= WAKE_WORD_THRESH:
-                            trigger_count += 1
-                            if trigger_count >= REQUIRED_TRIGGERS:
-                                wake_triggered = True
-                                self.wake_detected.emit()
-                                trigger_count = 0
-                                break
-                        else:
-                            trigger_count = max(0, trigger_count - 1)
-                    if self._ptt_active.is_set() or self._force_listen or wake_triggered or self._voice_awake:
-                        state           = S.LISTENING
-                        buf             = [mono.copy()]  # raw audio, same as stt_activation
-                        last_speech     = time.time()
-                        session_max_rms = rms_raw
-                        self.status_changed.emit("LISTENING")
-
-                # ── LISTENING: record until silence or PTT release ──
-                elif state == S.LISTENING:
-                    buf.append(mono.copy())  # raw audio, same as stt_activation
-                    if rms_raw > session_max_rms:
-                        session_max_rms = rms_raw
-                    if rms_raw >= SILENCE_THRESHOLD:
-                        last_speech = time.time()
-
-                    ptt_released           = self._ptt_stop.is_set() and not self._ptt_active.is_set()
-                    silence_dur            = time.time() - last_speech
-                    silence_timeout_reached = silence_dur >= SILENCE_TIMEOUT and not self._ptt_active.is_set()
-
-                    if ptt_released or silence_timeout_reached:
-                        self.status_changed.emit("THINKING")
-                        audio_data = np.concatenate(buf) if buf else np.array([], dtype=np.float32)
-
-                        # ── Layer 1: Pre-flight RMS gate ──────────────────────────────────
-                        # If the entire recording was too quiet, Whisper will hallucinate
-                        # filler phrases (e.g. "Terima kasih") instead of returning empty.
-                        # Skip the transcription call entirely for near-silent audio.
-                        if session_max_rms < MIN_SPEECH_RMS:
-                            print(f"[stt] Skipped (peak RMS {session_max_rms:.4f} < {MIN_SPEECH_RMS}) — no real speech detected.")
-                            text = ""
-                        else:
-                            # ── Layer 2: Whisper with no_speech_threshold ─────────────────
-                            # no_speech_threshold: segments whose no_speech_prob exceeds
-                            # this value are suppressed by Whisper before we even see them.
-                            # Params intentionally mirrored from the working stt_activation.py:
-                            # • condition_on_previous_text=False  → prevents context bleed
-                            #   between sessions which causes hallucinations.
-                            # • vad_parameters threshold=0.5      → tighter VAD gate on
-                            #   what counts as speech vs silence.
-                            segs, _ = stt.transcribe(
-                                audio_data, beam_size=5, language=STT_LANGUAGE,
-                                vad_filter=True,
-                                vad_parameters=dict(min_silence_duration_ms=400, threshold=0.5),
-                                condition_on_previous_text=False,
-                                no_speech_threshold=WHISPER_NO_SPEECH_THRESH,
-                                initial_prompt="perbesar, perkecil, zoom, buka, tutup, geser, pasien, scan, gambar, atas, bawah, kiri, kanan",
-                            )
-                            # ── Layer 2b: Per-segment no_speech_prob filter ───────────────
-                            # Whisper exposes no_speech_prob on each segment.  Drop any
-                            # segment that looks like silence / hallucination.
-                            good_parts = []
-                            for s in segs:
-                                nsp = getattr(s, "no_speech_prob", 0.0)
-                                if nsp < WHISPER_NO_SPEECH_THRESH:
-                                    good_parts.append(s.text.strip())
-                                else:
-                                    print(f"[stt] Dropped segment (no_speech_prob={nsp:.2f}): {s.text.strip()!r}")
-                            text = " ".join(good_parts).strip()
-
-                            # ── Layer 3: Post-transcription hallucination blocklist ────────
-                            # Known Whisper filler phrases on Indonesian silent audio.
-                            if text.lower().strip(" .") in {p.strip(" .") for p in _HALLUCINATION_BLOCKLIST}:
-                                print(f"[stt] Blocked hallucination: {text!r}")
-                                text = ""
-
-                        print(f"[stt] Transcribed: {text!r}  (peak_rms={session_max_rms:.4f})")
-                        self.transcription_ready.emit(text if text else "(nothing heard)")
-                        buf             = []
-                        state           = S.IDLE
-                        self._force_listen = False
-                        self._ptt_stop.clear()
-                        session_max_rms = 0.0
-                        if hasattr(oww, "reset"):  # FIX 1 from stt_activation
-                            oww.reset()
-                        with audio_q.mutex:         # FIX 2 from stt_activation
+                        with audio_q.mutex:
                             audio_q.queue.clear()
                         self.status_changed.emit("IDLE")
+
+                    try:
+                        block = audio_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+
+                    mono     = block[:, 0]
+                    rms_raw  = float(np.sqrt(np.mean(mono.astype(np.float32) ** 2)))
+                    self.mic_volume.emit(rms_raw)
+
+                    # ── IDLE: wake word detection ──
+                    if state == S.IDLE:
+                        # Exact same conversion as stt_activation._float32_to_int16
+                        chunk_i16   = (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16)
+                        predictions = oww.predict(chunk_i16)
+                        wake_triggered = False
+                        for ww_name, score in predictions.items():
+                            if score >= WAKE_WORD_THRESH:
+                                trigger_count += 1
+                                if trigger_count >= REQUIRED_TRIGGERS:
+                                    wake_triggered = True
+                                    self.wake_detected.emit()
+                                    trigger_count = 0
+                                    break
+                            else:
+                                trigger_count = max(0, trigger_count - 1)
+                        if self._force_listen or wake_triggered or self._voice_awake:
+                            print(f"[DBG][STT] → LISTENING | force={self._force_listen} wake_word={wake_triggered} voice_awake={self._voice_awake} processing={self._processing}")
+                            state           = S.LISTENING
+                            buf             = [mono.copy()]  # raw audio, same as stt_activation
+                            last_speech     = time.time()
+                            session_max_rms = rms_raw
+                            self.status_changed.emit("LISTENING")
+                            self.silence_progress.emit(0.0)  # reset bar saat baru masuk LISTENING
+
+                    # ── LISTENING: record until silence or PTT release ──
+                    elif state == S.LISTENING:
+                        buf.append(mono.copy())  # raw audio, same as stt_activation
+                        if rms_raw > session_max_rms:
+                            session_max_rms = rms_raw
+                        if rms_raw >= SILENCE_THRESHOLD:
+                            last_speech = time.time()
+
+                        silence_dur            = time.time() - last_speech
+                        silence_timeout_reached = silence_dur >= SILENCE_TIMEOUT
+
+                        # Emit progress bar: 0.0 saat baru diam, 1.0 saat mendekati SILENCE_TIMEOUT
+                        # Saat berbicara (rms >= SILENCE_THRESHOLD), last_speech terus diupdate
+                        # sehingga silence_dur ≈ 0 dan bar otomatis kembali ke kiri.
+                        self.silence_progress.emit(min(silence_dur / SILENCE_TIMEOUT, 1.0))
+
+                        if silence_timeout_reached:
+                            self.status_changed.emit("THINKING")
+                            audio_data = np.concatenate(buf) if buf else np.array([], dtype=np.float32)
+
+                            # ── Layer 1: Pre-flight RMS gate ──────────────────────────────────
+                            if session_max_rms < MIN_SPEECH_RMS:
+                                print(f"[stt] Skipped (peak RMS {session_max_rms:.4f} < {MIN_SPEECH_RMS}) — no real speech detected.")
+                                text = ""
+                            else:
+                                # ── Layer 2: Whisper with no_speech_threshold ─────────────────
+                                segs, _ = stt.transcribe(
+                                    audio_data, beam_size=5, language=STT_LANGUAGE,
+                                    vad_filter=True,
+                                    vad_parameters=dict(min_silence_duration_ms=400, threshold=0.5),
+                                    condition_on_previous_text=False,
+                                    no_speech_threshold=WHISPER_NO_SPEECH_THRESH,
+                                    initial_prompt="perbesar, perkecil, zoom, buka, tutup, geser, pasien, scan, gambar, atas, bawah, kiri, kanan",
+                                )
+                                good_parts = []
+                                for s in segs:
+                                    nsp = getattr(s, "no_speech_prob", 0.0)
+                                    if nsp < WHISPER_NO_SPEECH_THRESH:
+                                        good_parts.append(s.text.strip())
+                                    else:
+                                        print(f"[stt] Dropped segment (no_speech_prob={nsp:.2f}): {s.text.strip()!r}")
+                                text = " ".join(good_parts).strip()
+
+                                # ── Layer 3: Post-transcription hallucination blocklist ────────
+                                if text.lower().strip(" .") in {p.strip(" .") for p in _HALLUCINATION_BLOCKLIST}:
+                                    print(f"[stt] Blocked hallucination: {text!r}")
+                                    text = ""
+
+                            print(f"[stt] Transcribed: {text!r}  (peak_rms={session_max_rms:.4f})")
+                            print(f"[DBG][STT] Post-transcribe state: voice_awake={self._voice_awake} force_listen={self._force_listen} processing={self._processing}")
+                            self.transcription_ready.emit(text if text else "(nothing heard)")
+                            buf             = []
+                            state           = S.IDLE
+                            self._force_listen = False
+                            session_max_rms = 0.0
+                            if hasattr(oww, "reset"):  # FIX 1 from stt_activation
+                                oww.reset()
+                            with audio_q.mutex:         # FIX 2 from stt_activation
+                                audio_q.queue.clear()
+                            self.status_changed.emit("IDLE")
+                            self.silence_progress.emit(0.0)  # reset bar saat kembali ke IDLE
+                            print(f"[DBG][STT] Returned to IDLE. voice_awake={self._voice_awake} force_listen={self._force_listen} processing={self._processing}")
+
+                except Exception as e:
+                    print(f"[stt] Fatal error in loop: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    time.sleep(1) # Prevent tight crash loop
 
     def stop(self):
         self._running = False
@@ -420,6 +448,40 @@ class STTOverlayWindow(QWidget):
             "color: #AAAAAA; font-size: 18px; border: none; background: transparent; font-family: monospace;"
         )
         inner.addWidget(self.mic_lbl)
+
+        # ── Silence countdown bar ──────────────────────────────────────
+        # Mengisi dari kiri ke kanan saat keheningan mendekati batas 3.5s.
+        # Kosong saat berbicara, penuh saat Whisper akan dipanggil.
+        silence_row = QHBoxLayout()
+        silence_row.setContentsMargins(16, 0, 16, 8)
+        silence_row.setSpacing(8)
+
+        self._sil_label = QLabel("Silence:")
+        self._sil_label.setStyleSheet(
+            "color: #666666; font-size: 14px; border: none; background: transparent; font-family: monospace;"
+        )
+        self._sil_label.setFixedWidth(70)
+        silence_row.addWidget(self._sil_label)
+
+        self._sil_track = QFrame()
+        self._sil_track.setFixedHeight(14)
+        self._sil_track.setStyleSheet(
+            "background: rgba(255,255,255,12); border-radius: 7px;"
+        )
+        self._sil_fill = QFrame(self._sil_track)
+        self._sil_fill.setGeometry(0, 0, 0, 14)
+        self._sil_fill.setStyleSheet("background: #FFAA00; border-radius: 7px;")
+        silence_row.addWidget(self._sil_track)
+
+        self._sil_pct = QLabel("0%")
+        self._sil_pct.setStyleSheet(
+            "color: #888888; font-size: 14px; border: none; background: transparent; font-family: monospace;"
+        )
+        self._sil_pct.setFixedWidth(40)
+        self._sil_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        silence_row.addWidget(self._sil_pct)
+
+        inner.addLayout(silence_row)
         layout.addWidget(self.container)
         self.show()
 
@@ -438,6 +500,30 @@ class STTOverlayWindow(QWidget):
         bars    = int(pct / 5)
         bar_str = "█" * bars + "░" * (20 - bars)
         self.mic_lbl.setText(f"Mic Level: [{bar_str}] {pct}%")
+
+    def update_silence(self, progress: float):
+        """Update silence countdown bar di overlay. progress: 0.0-1.0."""
+        pct = int(progress * 100)
+        track_w = self._sil_track.width()
+        fill_w  = int(track_w * progress) if track_w > 0 else 0
+        self._sil_fill.setGeometry(0, 0, fill_w, 14)
+        self._sil_pct.setText(f"{pct}%")
+        # Gradasi warna: kuning → orange → merah
+        if progress >= 0.80:
+            color, text_color = "#FF3333", "#FF5555"
+        elif progress >= 0.50:
+            color, text_color = "#FF6600", "#FF8833"
+        elif progress > 0.05:
+            color, text_color = "#FFAA00", "#FFCC44"
+        else:
+            color, text_color = "#444444", "#666666"  # kosong
+        self._sil_fill.setStyleSheet(f"background: {color}; border-radius: 7px;")
+        self._sil_label.setStyleSheet(
+            f"color: {text_color}; font-size: 14px; border: none; background: transparent; font-family: monospace;"
+        )
+        self._sil_pct.setStyleSheet(
+            f"color: {text_color}; font-size: 14px; border: none; background: transparent; font-family: monospace;"
+        )
 
     def show_message(self, text, color, duration_ms=3000):
         self.update_state(text, color)
@@ -492,7 +578,13 @@ class ZeroTouchV3(QMainWindow):
         # Short-term memory for the LLM during a single WAKE session.
         # Cleared when voice goes to SLEEP.
         self._session_history = []
-        
+
+        # FIX: Flag utama yang diset di MAIN THREAD sebelum apapun dimulai.
+        # Digunakan oleh _check_voice_wake_timeout agar timer tidak mematikan
+        # voice saat sistem sedang merespons (LLM berpikir atau TTS bicara).
+        # Berbeda dengan _stt_thread._processing yang diset dari daemon thread.
+        self._is_responding = False
+
         # State Notulensi
         self.notulensi_active = False
         self.notulensi_buffer = []
@@ -519,12 +611,88 @@ class ZeroTouchV3(QMainWindow):
         self._pulse_timer.timeout.connect(self._tick_pulse)
         self._pulse_timer.start(50)
 
-        # Voice-wake inactivity timer — fires every second and auto-sleeps voice
-        # after VOICE_WAKE_TIMEOUT seconds of silence.  This is SEPARATE from
-        # SILENCE_TIMEOUT (which only controls how long the STT records).
+        # Setup startup synchronization
+        self._tts_warmup_done = False
+        self._startup_complete = False
+        
+        # Warmup TTS di background (juga men-generate audio startup)
+        threading.Thread(target=self._tts_warmup_worker, daemon=True).start()
+
+        # Timer untuk mengecek kesiapan semua komponen setiap 500ms
+        self._startup_timer = QTimer(self)
+        self._startup_timer.timeout.connect(self._check_startup_status_timer)
+        self._startup_timer.start(500)
+
+        # Voice-wake inactivity timer
         self._wake_timer = QTimer(self)
         self._wake_timer.timeout.connect(self._check_voice_wake_timeout)
         self._wake_timer.start(1000)
+
+    # ── STARTUP SYNC ──────────────────────────────────────────
+    def _tts_warmup_worker(self):
+        """Memanaskan TTS Piper agar run pertama kali tidak lemot, sekaligus buat audio startup"""
+        try:
+            import uuid, re, os
+            from tts_piper import synthesize_indonesian
+            self.startup_audio_file = os.path.join(V3_DIR, "system_ready.wav")
+            # Hanya buat jika belum ada untuk mempercepat (atau bisa di-overwrite)
+            synthesize_indonesian("Sistem siap digunakan", self.startup_audio_file)
+            self._tts_warmup_done = True
+            print("[v3] TTS Warmup complete.")
+        except Exception as e:
+            print(f"[v3] TTS Warmup failed: {e}")
+            self._tts_warmup_done = True  # Lanjut saja jika gagal
+
+    def _check_startup_status_timer(self):
+        """Timer yang berjalan tiap 500ms untuk mengecek apakah STT, RAG, dan TTS siap"""
+        if self._startup_complete:
+            self._startup_timer.stop()
+            return
+
+        stt_ready = getattr(self._stt_thread, "is_ready", False)
+        rag_ready = emr_rag.is_ready()
+        
+        missing = []
+        if not stt_ready: missing.append("STT")
+        if not rag_ready: missing.append("RAG")
+        if not self._tts_warmup_done: missing.append("TTS")
+
+        if missing:
+            msg = f"Menunggu komponen loading ({', '.join(missing)})..."
+            self._stt_overlay.update_state(msg, "#FFAA00")
+            self._stt_bar.setText(msg)
+            return
+
+        # If all ready
+        if True:
+            self._startup_complete = True
+            self._startup_timer.stop()
+            print("[v3] ALL COMPONENTS READY! Unlocking microphone...")
+            
+            # Putar audio selamat datang
+            if hasattr(self, "startup_audio_file") and os.path.exists(self.startup_audio_file):
+                def play_startup():
+                    import wave, sounddevice as sd, numpy as np
+                    try:
+                        with wave.open(self.startup_audio_file, 'rb') as wf:
+                            fs = wf.getframerate()
+                            audio = wf.readframes(wf.getnframes())
+                            audio_data = np.frombuffer(audio, dtype=np.int16)
+                            sd.play(audio_data, fs)
+                            sd.wait()
+                    except Exception as e:
+                        print(f"Startup audio err: {e}")
+                threading.Thread(target=play_startup, daemon=True).start()
+                
+            # Kembalikan HUD dan buka Mic
+            self._stt_overlay.update_state("STT: Waiting for 'Hello Zero Touch'...", "#00FFFF")
+            self._stt_bar.setText("STT: Waiting for 'Hello Zero Touch'...")
+            self._stt_bar.setStyleSheet(
+                "background: rgba(0,0,0,80); color: #00FFFF;"
+                " font-size: 11px; border-top: 1px solid rgba(255,255,255,15);"
+            )
+            self._stt_thread.set_processing(False)
+            self._add_chat("System", "Sistem siap digunakan.", is_user=False)
 
     # ── UI SETUP ──────────────────────────────────────────────
     def _setup_ui(self):
@@ -598,16 +766,107 @@ class ZeroTouchV3(QMainWindow):
         self._cam_label.setText("Camera initialising…")
         root.addWidget(self._cam_label)
 
-        # Gesture pill
-        self._gest_pill = QLabel("Gesture: —  |  FPS: —")
-        self._gest_pill.setFixedHeight(32)
+        # ── Unified info section: Gesture | Clutch | FPS + kedua progress bar ──
+        info_section = QFrame()
+        info_section.setFixedHeight(100)
+        info_section.setStyleSheet(
+            "QFrame { background: rgba(15,15,20,200); border-bottom: 1px solid rgba(255,255,255,20); }"
+        )
+        info_layout = QVBoxLayout(info_section)
+        info_layout.setContentsMargins(10, 5, 10, 8)
+        info_layout.setSpacing(6)
+
+        # Baris 1: Gesture status text (Gesture | Clutch | FPS)
+        self._gest_pill = QLabel("Gesture: —  |  Clutch: —  |  FPS: —")
         self._gest_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._gest_pill.setStyleSheet(
-            "background: rgba(255,255,255,8); color: rgba(255,255,255,160);"
-            " font-size: 11px; border-top: 1px solid rgba(255,255,255,20);"
-            " border-bottom: 1px solid rgba(255,255,255,20);"
+            "color: rgba(255,255,255,170); font-size: 10px; background: transparent; border: none;"
         )
-        root.addWidget(self._gest_pill)
+        info_layout.addWidget(self._gest_pill)
+
+        # Baris 2: Dua progress bar disusun vertikal
+        bars_widget = QFrame()
+        bars_widget.setStyleSheet("QFrame { background: transparent; border: none; }")
+        bars_v = QVBoxLayout(bars_widget)
+        bars_v.setContentsMargins(0, 0, 0, 0)
+        bars_v.setSpacing(20)
+
+        # ── Baris Gesture ──
+        g_row = QFrame()
+        g_h = QHBoxLayout(g_row)
+        g_h.setContentsMargins(0, 0, 0, 0)
+        g_h.setSpacing(8)
+
+        g_icon = QLabel("✋")
+        g_icon.setFixedSize(20, 20)
+        g_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        g_icon.setStyleSheet(
+            "QLabel { color: #44FF88; font-size: 14px;"
+            " background: transparent; border: none; font-family: 'Segoe UI Emoji', sans-serif; }"
+        )
+        g_h.addWidget(g_icon)
+
+        self._gest_prog_bar = QProgressBar()
+        self._gest_prog_bar.setMaximum(100)
+        self._gest_prog_bar.setValue(0)
+        self._gest_prog_bar.setTextVisible(False)
+        self._gest_prog_bar.setFixedHeight(12)
+        self._gest_prog_bar.setStyleSheet(
+            "QProgressBar { min-height: 12px; max-height: 12px; background-color: #224433; border-radius: 6px; border: 1px solid #336644; color: transparent; }"
+            "QProgressBar::chunk { background-color: #44FF88; border-radius: 6px; }"
+        )
+        g_h.addWidget(self._gest_prog_bar)
+
+        self._gest_state_lbl = QLabel("IDLE")
+        self._gest_state_lbl.setFixedWidth(40)
+        self._gest_state_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._gest_state_lbl.setStyleSheet(
+            "QLabel { color: rgba(68,255,136,160); font-size: 9px;"
+            " background: transparent; border: none; }"
+        )
+        g_h.addWidget(self._gest_state_lbl)
+        
+        bars_v.addWidget(g_row)
+
+        # ── Baris Voice ──
+        v_row = QFrame()
+        v_h = QHBoxLayout(v_row)
+        v_h.setContentsMargins(0, 0, 0, 0)
+        v_h.setSpacing(8)
+
+        v_icon = QLabel("🎤")
+        v_icon.setFixedSize(20, 20)
+        v_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        v_icon.setStyleSheet(
+            "QLabel { color: #FFAA00; font-size: 14px;"
+            " background: transparent; border: none; font-family: 'Segoe UI Emoji', sans-serif; }"
+        )
+        v_h.addWidget(v_icon)
+
+        self._voice_sil_bar = QProgressBar()
+        self._voice_sil_bar.setMaximum(100)
+        self._voice_sil_bar.setValue(0)
+        self._voice_sil_bar.setTextVisible(False)
+        self._voice_sil_bar.setFixedHeight(12)
+        self._voice_sil_bar.setStyleSheet(
+            "QProgressBar { min-height: 12px; max-height: 12px; background-color: #443311; border-radius: 6px; border: 1px solid #664411; color: transparent; }"
+            "QProgressBar::chunk { background-color: #FFAA00; border-radius: 6px; }"
+        )
+        v_h.addWidget(self._voice_sil_bar)
+
+        self._voice_sil_pct = QLabel("0%")
+        self._voice_sil_pct.setFixedWidth(40)
+        self._voice_sil_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._voice_sil_pct.setStyleSheet(
+            "QLabel { color: rgba(255,170,0,160); font-size: 9px;"
+            " background: transparent; border: none; }"
+        )
+        v_h.addWidget(self._voice_sil_pct)
+        
+        bars_v.addWidget(v_row)
+
+        info_layout.addWidget(bars_widget)
+        root.addWidget(info_section)
 
         # Chat log
         scroll = QScrollArea()
@@ -624,23 +883,8 @@ class ZeroTouchV3(QMainWindow):
         self._scroll = scroll
         root.addWidget(scroll)
 
-        # PTT button
-        self._ptt_btn = QPushButton("Hold SPACE to Talk")
-        self._ptt_btn.setFixedHeight(40)
-        self._ptt_btn.setStyleSheet(
-            "QPushButton { background: #333333; color: white; border-radius: 5px;"
-            " font-weight: bold; margin: 5px 10px; }"
-            "QPushButton:pressed { background: #555555; color: #00FFFF; }"
-        )
-        self._ptt_btn.pressed.connect(self._on_ptt_pressed)
-        self._ptt_btn.released.connect(self._on_ptt_released)
-        root.addWidget(self._ptt_btn)
 
-        # STT status bar + mic volume
-        stt_layout = QVBoxLayout()
-        stt_layout.setContentsMargins(0, 0, 0, 0)
-        stt_layout.setSpacing(0)
-
+        # STT text status only (bars sudah dipindah ke dual panel di atas)
         self._stt_bar = QLabel("STT: loading…")
         self._stt_bar.setFixedHeight(24)
         self._stt_bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -648,22 +892,7 @@ class ZeroTouchV3(QMainWindow):
             "background: rgba(0,0,0,80); color: rgba(255,255,255,120);"
             " font-size: 11px; border-top: 1px solid rgba(255,255,255,15);"
         )
-        stt_layout.addWidget(self._stt_bar)
-
-        self._mic_bar   = QFrame()
-        self._mic_bar.setFixedHeight(6)
-        self._mic_bar.setStyleSheet(
-            "background: #222222; border-bottom-left-radius: 20px; border-bottom-right-radius: 20px;"
-        )
-        self._mic_level = QFrame(self._mic_bar)
-        self._mic_level.setGeometry(0, 0, 0, 6)
-        self._mic_level.setStyleSheet("background: #00FFFF; border-bottom-left-radius: 20px;")
-        stt_layout.addWidget(self._mic_bar)
-
-        stt_container = QWidget()
-        stt_container.setLayout(stt_layout)
-        stt_container.setFixedHeight(30)
-        root.addWidget(stt_container)
+        root.addWidget(self._stt_bar)
 
         self._add_chat("System", "Zero Touch v3 started. Local Llama 3.2 pipeline active.", is_user=False)
 
@@ -680,7 +909,17 @@ class ZeroTouchV3(QMainWindow):
         self._stt_thread.transcription_ready.connect(self._on_transcription)
         self._stt_thread.status_changed.connect(self._on_stt_status)
         self._stt_thread.mic_volume.connect(self._update_mic_volume)
+        self._stt_thread.silence_progress.connect(self._update_silence_progress)
         self._stt_thread.start()
+        
+        # Block mic secara default sampai _check_startup_status_timer membuka kuncinya
+        self._stt_thread.set_processing(True)
+        self._stt_overlay.update_state("Menunggu komponen loading...", "#FFAA00")
+        self._stt_bar.setText("Menunggu komponen loading...")
+        self._stt_bar.setStyleSheet(
+            "background: rgba(0,0,0,80); color: #FFAA00;"
+            " font-size: 11px; border-top: 1px solid rgba(255,255,255,15);"
+        )
 
     # ── GESTURE CALLBACKS ─────────────────────────────────────
     def _on_frame(self, cv_img, state, progress, mlp_gest, fps):
@@ -694,6 +933,7 @@ class ZeroTouchV3(QMainWindow):
         except Exception:
             pass
         self._gest_pill.setText(f"Gesture: {mlp_gest}  |  Clutch: {state}  |  FPS: {int(fps)}")
+        self._update_gesture_bar(progress, state)
 
     def _on_gesture_wake(self):
         if not self._gest_wake:
@@ -703,7 +943,7 @@ class ZeroTouchV3(QMainWindow):
     def _on_gesture_sleep(self):
         if self._gest_wake:
             self._set_gest_wake(False)
-            self._add_chat("System", "Gesture Asleep (Fist hold).", is_user=False)
+            self._add_chat("System", "Gesture Asleep (No Hand / Unknown hold).", is_user=False)
 
     # ── STT CALLBACKS ─────────────────────────────────────────
     def _on_stt_wake(self):
@@ -739,45 +979,87 @@ class ZeroTouchV3(QMainWindow):
         )
 
     def _update_mic_volume(self, rms: float):
+        # Mic volume ditampilkan di overlay besar (bukan di main window bar)
         self._stt_overlay.update_mic(rms)
-        width_ratio = min(rms * 50.0, 1.0)
-        bar_width   = int(self._mic_bar.width() * width_ratio)
-        self._mic_level.setGeometry(0, 0, bar_width, 6)
-        self._mic_level.setStyleSheet("background: #00FFFF; border-bottom-left-radius: 20px;")
+
+    def _update_gesture_bar(self, progress: float, state: str):
+        """Update gesture activation progress bar."""
+        pct = int(min(max(progress, 0.0), 1.0) * 100)
+        self._gest_prog_bar.setValue(pct)
+        
+        if state == "SLEEPING":
+            self._gest_state_lbl.setText(f"Sleeping... {pct}%")
+            self._gest_state_lbl.setStyleSheet(
+                "QLabel { color: #FF4444; font-size: 9px; font-weight: bold; background: transparent; border: none; }"
+            )
+            self._gest_prog_bar.setStyleSheet(
+                "QProgressBar { min-height: 12px; max-height: 12px; background-color: #442222; border-radius: 6px; border: 1px solid #663333; color: transparent; }"
+                "QProgressBar::chunk { background-color: #FF4444; border-radius: 6px; }"
+            )
+        elif state == "ACTIVE":
+            self._gest_state_lbl.setText("ACTIVE")
+            self._gest_state_lbl.setStyleSheet(
+                "color: #44FF88; font-size: 9px; font-weight: bold;"
+                " background: transparent; border: none;"
+            )
+            self._gest_prog_bar.setStyleSheet(
+                "QProgressBar { min-height: 12px; max-height: 12px; background-color: #224433; border-radius: 6px; border: 1px solid #336644; color: transparent; }"
+                "QProgressBar::chunk { background-color: #44FF88; border-radius: 6px; }"
+            )
+        elif pct > 0:
+            color = "#AAFF66"
+            self._gest_state_lbl.setText(f"Hold... {pct}%")
+            self._gest_state_lbl.setStyleSheet(
+                "QLabel { color: #AAFF66; font-size: 9px; background: transparent; border: none; }"
+            )
+            self._gest_prog_bar.setStyleSheet(
+                "QProgressBar { min-height: 12px; max-height: 12px; background-color: #224433; border-radius: 6px; border: 1px solid #336644; color: transparent; }"
+                "QProgressBar::chunk { background-color: #AAFF66; border-radius: 6px; }"
+            )
+        else:
+            self._gest_state_lbl.setText("IDLE")
+            self._gest_state_lbl.setStyleSheet(
+                "QLabel { color: rgba(68,255,136,120); font-size: 9px; background: transparent; border: none; }"
+            )
+
+    def _update_silence_progress(self, progress: float):
+        """Update silence countdown bar (voice: LISTENING → TRANSCRIBING transition) + overlay."""
+        pct = int(progress * 100)
+        self._voice_sil_bar.setValue(pct)
+        self._voice_sil_pct.setText(f"{pct}%")
+        # Gradasi warna: kuning → orange → merah semakin dekat ke transcribe
+        if progress >= 0.80:
+            color, track, border = "#FF3333", "#441111", "#661111"
+        elif progress >= 0.50:
+            color, track, border = "#FF6600", "#442211", "#663311"
+        elif progress > 0.0:
+            color, track, border = "#FFAA00", "#443311", "#664411"
+        else:
+            color, track, border = "#FFAA00", "#443311", "#664411"
+        self._voice_sil_bar.setStyleSheet(
+            f"QProgressBar {{ min-height: 12px; max-height: 12px; background-color: {track}; border-radius: 6px; border: 1px solid {border}; color: transparent; }}"
+            f"QProgressBar::chunk {{ background-color: {color}; border-radius: 6px; }}"
+        )
+        self._voice_sil_pct.setStyleSheet(
+            f"QLabel {{ color: {color}; font-size: 9px; background: transparent; border: none; }}"
+        )
+        self._stt_overlay.update_silence(progress)
 
     # ── Voice-wake inactivity watchdog ─────────────────────────
     def _check_voice_wake_timeout(self):
-        """Called every second by _wake_timer.  Puts voice to sleep automatically
-        after VOICE_WAKE_TIMEOUT seconds of no real speech activity."""
-        if not self._voice_wake:
-            return  # already asleep, nothing to do
-        if self._last_voice_activity == 0.0:
-            return  # clock not started yet
-        # FIX: Jangan tidur selama notulensi aktif — dokter butuh jeda antar kalimat
-        if getattr(self, 'notulensi_active', False):
-            self._last_voice_activity = time.time()  # terus perpanjang timer
-            self._stt_bar.setText("STT: Notulensi aktif — mendengarkan...")
-            return
-        elapsed = time.time() - self._last_voice_activity
-        # Show countdown in the STT bar when getting close to timeout
-        remaining = VOICE_WAKE_TIMEOUT - elapsed
-        if remaining <= 5.0:
-            self._stt_bar.setText(f"STT: Voice sleep in {int(remaining)}s...")
-        if elapsed >= VOICE_WAKE_TIMEOUT:
-            print(f"[v1] Voice wake timeout after {elapsed:.0f}s of inactivity.")
-            self._set_voice_wake(False)
-            self._add_chat("System", f"Voice Asleep (no activity for {int(VOICE_WAKE_TIMEOUT)}s).", is_user=False)
+        """Auto-sleep dimatikan sesuai permintaan User. 
+        Sistem sekarang menganut 'One-Shot' (tidur seketika setelah proses selesai)."""
+        pass
 
     # ── TRANSCRIPTION → OPENCLAW PIPELINE ────────────────────
     def _on_transcription(self, text: str):
-        is_ptt = getattr(self, "_last_was_ptt", False)
-        self._last_was_ptt = False
-
         # ── Guard: ignore empty / noise-only results ──────────
         # Whisper sometimes returns an empty string or "(nothing heard)" when
         # there was silence or mic noise. Sending these to the LLM causes it
         # to hallucinate random tool calls. Drop them silently.
         clean = text.strip()
+        print(f"[DBG][V3] _on_transcription called: text={clean!r}")
+        print(f"[DBG][V3] State: _voice_wake={self._voice_wake} _is_responding={self._is_responding} _stt_thread._processing={getattr(self._stt_thread, '_processing', '?')} _stt_thread._voice_awake={getattr(self._stt_thread, '_voice_awake', '?')} _stt_thread._force_listen={getattr(self._stt_thread, '_force_listen', '?')} notulensi_active={self.notulensi_active}")
         if not clean or clean == "(nothing heard)":
             print(f"[v1] Empty transcription ignored: {text!r}")
             return
@@ -795,8 +1077,9 @@ class ZeroTouchV3(QMainWindow):
         if not self._voice_wake and any(w in text_lower for w in wake_variants):
             self._add_chat("You (voice)", clean, is_user=True)
             self._set_voice_wake(True)
-            self._last_voice_activity = time.time()  # start inactivity clock
+            self._last_voice_activity = time.time()
             self._add_chat("System", "Voice Woken (detected 'hello zero touch').", is_user=False)
+            self._is_responding = True  # freeze timer sebelum spawn TTS
             self._speak("Halo, ada yang bisa saya bantu?")
             return
 
@@ -805,38 +1088,18 @@ class ZeroTouchV3(QMainWindow):
             self._add_chat("You (voice)", clean, is_user=True)
             self._set_voice_wake(False)
             self._add_chat("System", "Voice Asleep...", is_user=False)
+            self._is_responding = True
             self._speak("Baik, saya akan berhenti mendengarkan")
             return
 
         # WAKE state — route to processing pipeline
-        if self._voice_wake or is_ptt:
+        if self._voice_wake:
             self._last_voice_activity = time.time()  # reset inactivity clock on every real command
             self._add_chat("You (voice)", clean, is_user=True)
 
-            # ── FIX: Notulensi mode intercept ──────────────────────────
-            # Jika notulensi aktif, periksa dulu apakah ini perintah stop.
-            # Jika bukan, catat ke buffer dan langsung jawab "sudah dicatat".
-            # Jangan kirim ke LLM supaya tidak salah diinterpretasikan sebagai perintah.
-            if self.notulensi_active:
-                stop_notul_variants = [
-                    "berhenti notulensi", "stop notulensi", "hentikan notulensi",
-                    "selesai notulensi", "akhiri notulensi", "notulensi selesai",
-                    "notulensi berhenti", "notulensi dihentikan", "noturansi",
-                    "hentikan rekam", "stop rekam", "berhenti rekam",
-                ]
-                if any(v in text_lower for v in stop_notul_variants):
-                    # Ini perintah stop — kirim ke LangChain untuk eksekusi berhenti_notulensi()
-                    threading.Thread(
-                        target=self._process_pipeline, args=(clean,), daemon=True
-                    ).start()
-                else:
-                    # Ini diktat notulensi — catat ke buffer dan acknowledge singkat
-                    self.notulensi_buffer.append(clean)
-                    self._add_chat("Notulensi", f"📝 {clean}", is_user=False)
-                    self._speak("Baik, sudah dicatat.")
-                return
-            # ── End notulensi intercept ─────────────────────────────────
 
+
+            self._is_responding = True  # freeze timer sebelum pipeline dimulai
             threading.Thread(
                 target=self._process_pipeline, args=(clean,), daemon=True
             ).start()
@@ -856,7 +1119,9 @@ class ZeroTouchV3(QMainWindow):
                 rag_query_cb=emr_rag.query,
                 rag_ready_cb=emr_rag.is_ready,
                 start_notul_cb=self._start_notulensi,
-                stop_notul_cb=self._stop_notulensi
+                stop_notul_cb=self._stop_notulensi,
+                write_notul_cb=self._write_notulensi,
+                get_notul_state_cb=lambda: self.notulensi_active
             )
             print("[v3] LangChain Agent initialized.")
         except Exception as e:
@@ -867,6 +1132,12 @@ class ZeroTouchV3(QMainWindow):
         self.notulensi_active = True
         self.notulensi_buffer = []
         print("[v3] Notulensi started.")
+
+    def _write_notulensi(self, teks: str):
+        if self.notulensi_active:
+            import time
+            self.notulensi_buffer.append(teks)
+            self._add_chat("Notulensi", f"📝 {teks}", is_user=False)
 
     def _stop_notulensi(self):
         self.notulensi_active = False
@@ -888,9 +1159,11 @@ class ZeroTouchV3(QMainWindow):
         llm = ChatOllama(model="llama3.1:latest", temperature=0, base_url="http://127.0.0.1:11434")
         
         prompt = (
-            "Berikut adalah hasil transkripsi kasar dari ucapan seorang dokter selama pemeriksaan:\n\n"
+            "Berikut adalah kumpulan transkripsi kasar dari ucapan seorang dokter selama pemeriksaan:\n\n"
             f"{raw_text}\n\n"
             "Tugas Anda: Rapikan teks di atas menjadi catatan medis/notulensi yang terstruktur dan profesional. "
+            "Setiap baris ucapan (transcript) di atas harus dirangkum secara terpisah. "
+            "PENTING: Pisahkan setiap rangkuman dari masing-masing sesi ucapan dengan 2x enter (baris kosong). "
             "Hilangkan kata-kata pengisi, kesalahan pengucapan, atau perintah ke asisten AI (seperti 'Jarvis tolong...'). "
             "Jangan tambahkan informasi medis yang tidak ada di teks asli. "
             "Gunakan bahasa Indonesia yang baku dan format yang rapi."
@@ -899,7 +1172,7 @@ class ZeroTouchV3(QMainWindow):
         try:
             response = llm.invoke([HumanMessage(content=prompt)])
             cleaned_text = response.content
-            
+
             notul_dir = os.path.join(V3_DIR, "Notul")
             os.makedirs(notul_dir, exist_ok=True)
             
@@ -911,9 +1184,6 @@ class ZeroTouchV3(QMainWindow):
                 f.write(cleaned_text)
                 
             print(f"[v3] Notulensi berhasil disimpan ke: {filepath}")
-            # Add message to UI via signal/invoke since we are in a thread
-            # Simplest is just printing since TTS and UI are busy or we can just chat
-            # We'll use a delayed UI update if possible, but print is enough.
         except Exception as e:
             print(f"[v3] Gagal merapikan notulensi: {e}")
 
@@ -921,22 +1191,35 @@ class ZeroTouchV3(QMainWindow):
     #  LANGCHAIN PIPELINE EXECUTION
     # ════════════════════════════════════════════════════════
     def _process_pipeline(self, prompt: str):
-        self._stt_thread.set_processing(True)  # Block mic input
+        # _is_responding sudah diset True di main thread sebelum thread ini dilaunch.
+        # set_processing(True) di sini memblokir STT audio callback.
+        self._stt_thread.set_processing(True)
+        print(f"[DBG][PIPELINE] START: prompt={prompt!r} _is_responding={self._is_responding} _voice_wake={self._voice_wake}")
         self._add_chat("System", "Thinking (LangChain)...", is_user=False)
         try:
             if not getattr(self, "lc_agent", None):
                 self._add_chat("System", "LangChain Agent not initialized.", is_user=False)
                 return
-                
+
             output = self.lc_agent.process_prompt(prompt)
+            print(f"[DBG][PIPELINE] Agent returned: {repr(output)[:80]}")
             self._add_chat("Jarvis", output, is_user=False)
-            self._speak(output)
-            
+            # Blocking — finally hanya jalan setelah audio benar-benar selesai
+            self._tts_worker_inner(output)
+
         except Exception as e:
             print(f"[LangChain] Error: {e}")
             self._add_chat("System", f"Agent Error: {e}", is_user=False)
         finally:
-            self._stt_thread.set_processing(False)  # Unblock mic input
+            self._stt_thread.set_processing(False)
+            self._is_responding = False
+            self._last_voice_activity = time.time()  # mulai ulang countdown timeout
+            
+            # Auto-sleep: Langsung kembali tidur kecuali notulensi sedang aktif
+            if not getattr(self, "notulensi_active", False):
+                self._set_voice_wake(False)
+                
+            print(f"[DBG][PIPELINE] DONE: _is_responding={self._is_responding} _voice_wake={self._voice_wake} voice_awake={getattr(self._stt_thread, '_voice_awake', '?')} force_listen={getattr(self._stt_thread, '_force_listen', '?')} processing={getattr(self._stt_thread, '_processing', '?')}")
 
     # ── Patient name extractor ────────────────────────────
     def _extract_patient_name(self, prompt: str) -> str:
@@ -1179,21 +1462,56 @@ class ZeroTouchV3(QMainWindow):
 
     # ── TTS-only path ──────────────────────────────────────
     def _speak(self, text: str):
+        # _is_responding harus sudah diset True oleh caller sebelum memanggil _speak.
+        # set_processing(True) memblokir STT audio callback.
+        self._stt_thread.set_processing(True)
+        print(f"[DBG][TTS] _speak called: text={repr(text)[:60]} _is_responding={self._is_responding} _voice_wake={self._voice_wake}")
         threading.Thread(target=self._tts_worker, args=(text,), daemon=True).start()
 
-    def _tts_worker(self, text: str):
+    def _tts_worker_inner(self, text: str):
+        """Eksekusi TTS secara BLOCKING (tanpa spawn thread).
+        Dipakai oleh _process_pipeline agar finally-nya tepat waktu.
+        set_processing dikelola oleh caller (_process_pipeline).
+        """
+        import uuid, re
+        out_file = f"tts_v1_{uuid.uuid4().hex[:6]}.wav"
+        tts_text = re.sub(r"[*+#_~`\[\]()]", "", text)
         try:
-            import uuid, re
-            out_file = f"tts_v1_{uuid.uuid4().hex[:6]}.wav"
-            tts_text = re.sub(r"[*+#_~`\[\]()]", "", text)
             from tts_piper import synthesize_indonesian
             synthesize_indonesian(tts_text, out_file)
-            import winsound
+
             if os.path.exists(out_file):
-                winsound.PlaySound(out_file, winsound.SND_FILENAME)
-                os.remove(out_file)
+                try:
+                    import wave
+                    import sounddevice as sd
+                    with wave.open(out_file, 'rb') as wf:
+                        fs = wf.getframerate()
+                        audio = wf.readframes(wf.getnframes())
+                        audio_data = np.frombuffer(audio, dtype=np.int16)
+                        sd.play(audio_data, fs)
+                        sd.wait()
+                except Exception as e:
+                    print(f"[v3] sounddevice play error: {e}, falling back to winsound")
+                    import winsound
+                    winsound.PlaySound(out_file, winsound.SND_FILENAME)
+                finally:
+                    if os.path.exists(out_file):
+                        os.remove(out_file)
         except Exception as e:
             self._add_chat("System", f"❌ TTS Error: {e}", is_user=False)
+
+    def _tts_worker(self, text: str):
+        """Eksekusi TTS secara non-blocking (dipakai oleh _speak).
+        set_processing sudah diset True oleh _speak() sebelum thread ini berjalan.
+        """
+        try:
+            self._tts_worker_inner(text)
+        finally:
+            self._stt_thread.set_processing(False)
+            # Reset _is_responding dan perbarui timestamp aktivitas
+            self._is_responding = False
+            self._last_voice_activity = time.time()
+            print(f"[DBG][TTS] _tts_worker DONE: _is_responding={self._is_responding} _voice_wake={self._voice_wake} voice_awake={getattr(self._stt_thread, '_voice_awake', '?')} force_listen={getattr(self._stt_thread, '_force_listen', '?')} processing={getattr(self._stt_thread, '_processing', '?')}")
 
     # ── STATE MANAGEMENT ──────────────────────────────────────
     def _set_gest_wake(self, wake: bool):
@@ -1235,39 +1553,7 @@ class ZeroTouchV3(QMainWindow):
                 " border-radius: 8px; padding: 2px 8px;"
             )
             self._stt_overlay.update_state("STT: Waiting for 'Hello Zero Touch'...", "#00FFFF")
-            self._session_history = []
-            if getattr(self, "lc_agent", None):
-                self.lc_agent.session_history = []
 
-    # ── PTT ───────────────────────────────────────────────────
-    def _on_ptt_pressed(self):
-        self._ptt_btn.setStyleSheet(
-            "QPushButton { background: #555555; color: #00FFFF; border-radius: 5px;"
-            " font-weight: bold; margin: 5px 10px; }"
-        )
-        self._ptt_btn.setText("🎙️ Listening...")
-        if hasattr(self, "_stt_thread"):
-            self._stt_thread.ptt_start()
-
-    def _on_ptt_released(self):
-        self._ptt_btn.setStyleSheet(
-            "QPushButton { background: #333333; color: white; border-radius: 5px;"
-            " font-weight: bold; margin: 5px 10px; }"
-        )
-        self._ptt_btn.setText("Hold SPACE to Talk")
-        self._last_was_ptt = True
-        if hasattr(self, "_stt_thread"):
-            self._stt_thread.ptt_stop()
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self._on_ptt_pressed()
-        super().keyPressEvent(event)
-
-    def keyReleaseEvent(self, event):
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
-            self._on_ptt_released()
-        super().keyReleaseEvent(event)
 
     # ── CHAT LOG ──────────────────────────────────────────────
     def _add_chat(self, sender: str, text: str, is_user: bool):
